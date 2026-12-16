@@ -3,6 +3,7 @@
  * Copyright (c) 2026 MediaTek Inc.
  */
 #include <linux/acpi.h>
+#include <linux/cpuidle.h>
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/miscdevice.h>
@@ -846,6 +847,44 @@ static int __init pwrap_usb4_report_pending(void)
 }
 late_initcall(pwrap_usb4_report_pending);
 
+/*
+ * Standby LPI enable.
+ *
+ * The firmware keeps the system-level _LPI state of \_SB.SYSM ("Standby-DRIPS"
+ * on the HP OmniBook X 14) out of reach until the OS calls ELST(1) on this
+ * device: until then MPEL is 0 and _LPI reports the state with a residency and
+ * a wake latency of 0xFFFFFFFF, so cpuidle never selects it and the SoC never
+ * reaches its standby state, in suspend-to-idle either.
+ *
+ * _LPI is read when the ACPI processor driver binds (module_init), after this
+ * built-in driver (subsys_initcall), so calling ELST from probe is in time as
+ * long as probe is not deferred; warn if cpuidle is already set up.
+ */
+static bool standby_lpi = true;
+module_param(standby_lpi, bool, 0444);
+MODULE_PARM_DESC(standby_lpi,
+		 "Call ELST(1) to enable the firmware's standby LPI state (default: true)");
+
+static void pwrap_enable_standby_lpi(struct device *dev)
+{
+	acpi_handle handle = ACPI_HANDLE(dev);
+	acpi_status status;
+
+	if (!standby_lpi || !acpi_has_method(handle, "ELST"))
+		return;
+
+	status = acpi_execute_simple_method(handle, "ELST", 1);
+	if (ACPI_FAILURE(status)) {
+		dev_warn(dev, "ELST(1) failed: %s\n", acpi_format_exception(status));
+		return;
+	}
+
+	if (cpuidle_get_driver())
+		dev_warn(dev, "standby LPI enabled after cpuidle setup, it stays unused until reboot\n");
+	else
+		dev_info(dev, "standby LPI enabled\n");
+}
+
 static int mtk_pwrap_probe(struct platform_device *pdev)
 {
 	const struct acpi_device_id	*id;
@@ -902,6 +941,9 @@ static int mtk_pwrap_probe(struct platform_device *pdev)
 	else
 		dev_info(dev, "platform id 0x%llx is not MT8901, DVFSRC flag not written\n",
 			 priv->plid);
+
+	if (priv->plid == PWRAP_PLID_MT8901)
+		pwrap_enable_standby_lpi(dev);
 
 	/*
 	 * Set performance mode to BestPerf setting by default on driver probe
